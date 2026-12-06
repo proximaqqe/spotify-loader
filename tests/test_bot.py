@@ -13,6 +13,21 @@ class BotTests(unittest.TestCase):
         self.assertIsNone(bot.track_url("https://open.spotify.com/album/0123456789ABCDEFGHIJKL"))
         self.assertIsNone(bot.track_url("https://example.com/track/0123456789ABCDEFGHIJKL"))
 
+    def test_open_license(self):
+        self.assertTrue(bot.open_license("https://creativecommons.org/licenses/by/4.0/"))
+        self.assertTrue(bot.open_license("https://creativecommons.org/publicdomain/zero/1.0/"))
+        self.assertFalse(bot.open_license(None))
+        self.assertFalse(bot.open_license("https://creativecommons.org.evil.example/licenses/by/4.0/"))
+        self.assertFalse(bot.open_license("https://example.com/free"))
+
+    def test_exact_matching(self):
+        self.assertTrue(bot.matching(["Other", " Example Artist "], "example artist"))
+        self.assertFalse(bot.matching("Example Artist tribute", "Example Artist"))
+
+    def test_provider_error(self):
+        self.assertEqual(bot.classify_download_error("AudioProviderError"), "AUDIO_PROVIDER")
+        self.assertEqual(bot.classify_download_error("HTTP Error 403"), "SOURCE_ACCESS_DENIED")
+
     def test_owner(self):
         update = SimpleNamespace(effective_user=SimpleNamespace(id=123),
                                  effective_chat=SimpleNamespace(type="private"))
