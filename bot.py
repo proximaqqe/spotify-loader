@@ -56,29 +56,65 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
         'Не все записи доступны для скачивания.')
 
 
+class DownloadError(RuntimeError):
+    def __init__(self, code: str):
+        super().__init__(code)
+        self.code = code
+
+
+def classify_download_error(output: str) -> str:
+    text = output.lower()
+    if any(x in text for x in ('unrecognized arguments', 'invalid choice', 'no such option')):
+        return 'CLI_ARGUMENTS'
+    if any(x in text for x in ('429', 'too many requests', 'rate limit')):
+        return 'RATE_LIMIT'
+    if any(x in text for x in ('sign in to confirm', 'not a bot', 'http error 403', 'forbidden')):
+        return 'SOURCE_ACCESS_DENIED'
+    if any(x in text for x in ('invalid_client', 'invalid client', 'invalid_grant', 'spotifyexception', '401 client error', 'unauthorized')):
+        return 'METADATA_AUTH_OR_API'
+    if any(x in text for x in ('no matches', 'no results', 'no song matches', 'could not find', 'no matching')):
+        return 'NO_MATCH'
+    if any(x in text for x in ('ffmpeg not found', 'ffmpeg is not installed', 'ffprobe not found', 'postprocessing:')):
+        return 'AUDIO_PROCESSING'
+    if any(x in text for x in ('connectionerror', 'connection refused', 'network is unreachable', 'timed out', 'timeout')):
+        return 'NETWORK'
+    if any(x in text for x in ('permissionerror', 'permission denied', 'no space left')):
+        return 'FILESYSTEM'
+    return 'UNKNOWN'
+
+
 async def download(url: str, folder: Path) -> Path:
     env = {k: v for k, v in os.environ.items() if k not in {'BOT_TOKEN', 'WEBHOOK_SECRET', 'OWNER_ID'}}
-    proc = await asyncio.create_subprocess_exec(
-        'spotdl', 'download', url, '--format', 'mp3', '--bitrate', '128k',
-        '--output', str(folder / '{artists} - {title}.{output-ext}'),
-        '--headless', '--threads', '1',
-        cwd=folder, env=env, stdout=asyncio.subprocess.DEVNULL,
-        stderr=asyncio.subprocess.DEVNULL, start_new_session=True,
-    )
-    try:
-        await asyncio.wait_for(proc.wait(), timeout=240)
-    finally:
-        if proc.returncode is None:
-            try:
-                os.killpg(proc.pid, signal.SIGKILL)
-            except ProcessLookupError:
-                pass
-            await proc.wait()
-    if proc.returncode != 0:
-        raise RuntimeError(f'spotDL exit status {proc.returncode}')
+    # Keep subprocess output only in the temporary directory. Never log raw output:
+    # third-party tools can print credentials or URLs with sensitive parameters.
+    diagnostic_path = folder / 'download.log'
+    with diagnostic_path.open('wb') as diagnostic:
+        proc = await asyncio.create_subprocess_exec(
+            'spotdl', 'download', url, '--format', 'mp3', '--bitrate', '128k',
+            '--output', str(folder / '{artists} - {title}.{output-ext}'),
+            '--headless', '--threads', '1',
+            cwd=folder, env=env, stdout=diagnostic,
+            stderr=asyncio.subprocess.STDOUT, start_new_session=True,
+        )
+        try:
+            await asyncio.wait_for(proc.wait(), timeout=240)
+        finally:
+            if proc.returncode is None:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                await proc.wait()
     files = sorted(folder.rglob('*.mp3'))
-    if len(files) != 1 or not files[0].stat().st_size:
-        raise RuntimeError('Expected exactly one nonempty MP3')
+    if proc.returncode != 0 or len(files) != 1 or not files[0].stat().st_size:
+        with diagnostic_path.open('rb') as diagnostic:
+            diagnostic.seek(max(0, diagnostic_path.stat().st_size - 128_000))
+            output = diagnostic.read().decode('utf-8', errors='replace')
+        category = classify_download_error(output)
+        exception_names = sorted(set(re.findall(r'\b[A-Za-z][A-Za-z0-9]*(?:Error|Exception)\b', output)))[:8]
+        log.warning('spotDL diagnostics: category=%s exit=%s mp3_count=%s errors=%s',
+                    category, proc.returncode, len(files), ','.join(exception_names) or '-')
+        raise DownloadError(category)
     return files[0]
 
 
@@ -106,6 +142,8 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 with path.open('rb') as audio:
                     await msg.reply_audio(audio=audio, filename=path.name, write_timeout=120,
                                           read_timeout=120, connect_timeout=30)
+        except DownloadError as exc:
+            await msg.reply_text(f'Не удалось получить MP3. Код диагностики: {exc.code}.')
         except asyncio.TimeoutError:
             log.warning('Download timed out')
             await msg.reply_text('⌛ Истекло время обработки. Попробуй другой трек.')
