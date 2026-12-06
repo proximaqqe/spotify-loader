@@ -80,6 +80,10 @@ def classify_download_error(output: str) -> str:
         return 'NETWORK'
     if any(x in text for x in ('permissionerror', 'permission denied', 'no space left')):
         return 'FILESYSTEM'
+    if any(x in text for x in ('deno not found', 'no supported javascript runtime', 'javascript runtime could not be found')):
+        return 'JS_RUNTIME'
+    if 'audioprovidererror' in text or 'yt-dlp download error' in text:
+        return 'AUDIO_PROVIDER'
     return 'UNKNOWN'
 
 
@@ -93,6 +97,7 @@ async def download(url: str, folder: Path) -> Path:
             'spotdl', 'download', url, '--format', 'mp3', '--bitrate', '128k',
             '--output', str(folder / '{artists} - {title}.{output-ext}'),
             '--headless', '--threads', '1',
+            '--audio', 'youtube-music', 'youtube', 'soundcloud', 'bandcamp',
             cwd=folder, env=env, stdout=diagnostic,
             stderr=asyncio.subprocess.STDOUT, start_new_session=True,
         )
@@ -143,7 +148,11 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     await msg.reply_audio(audio=audio, filename=path.name, write_timeout=120,
                                           read_timeout=120, connect_timeout=30)
         except DownloadError as exc:
-            await msg.reply_text(f'Не удалось получить MP3. Код диагностики: {exc.code}.')
+            if exc.code == 'AUDIO_PROVIDER':
+                await msg.reply_text('Источник не предоставил аудиофайл. Код: AUDIO_PROVIDER. '
+                    'Попробуй другую запись, доступную для разрешённого скачивания. /test — проверка MP3 и Telegram.')
+            else:
+                await msg.reply_text(f'Не удалось получить MP3. Код диагностики: {exc.code}.')
         except asyncio.TimeoutError:
             log.warning('Download timed out')
             await msg.reply_text('⌛ Истекло время обработки. Попробуй другой трек.')
@@ -151,6 +160,41 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
             log.warning('Track processing failed: %s', type(exc).__name__)
             await msg.reply_text('Не удалось получить или отправить MP3. '
                 'Запись может быть недоступна, либо источник блокирует запросы сервера.')
+
+
+async def test_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_owner(update):
+        await start(update, context)
+        return
+    msg = update.message
+    if busy.locked():
+        await msg.reply_text('Уже выполняется обработка. Попробуй позже.')
+        return
+    async with busy:
+        try:
+            with tempfile.TemporaryDirectory(prefix='music-test-') as tmp:
+                path = Path(tmp) / 'test.mp3'
+                proc = await asyncio.create_subprocess_exec(
+                    'ffmpeg', '-nostdin', '-v', 'error', '-f', 'lavfi',
+                    '-i', 'sine=frequency=440:duration=2', '-c:a', 'libmp3lame',
+                    '-b:a', '128k', str(path),
+                    stdout=asyncio.subprocess.DEVNULL, stderr=asyncio.subprocess.DEVNULL)
+                try:
+                    await asyncio.wait_for(proc.wait(), timeout=20)
+                finally:
+                    if proc.returncode is None:
+                        proc.kill()
+                        await proc.wait()
+                if proc.returncode or not path.is_file() or not path.stat().st_size:
+                    raise RuntimeError('Test MP3 generation failed')
+                with path.open('rb') as audio:
+                    await msg.reply_audio(audio=audio, filename='test.mp3', title='Тест MP3 (440 Гц)',
+                                          write_timeout=30, read_timeout=30)
+                await msg.reply_text('✅ FFmpeg и отправка MP3 через Telegram работают. Музыкальные источники этим тестом не проверяются.')
+                log.info('Local MP3 smoke test passed')
+        except Exception as exc:
+            log.warning('Local MP3 smoke test failed: %s', type(exc).__name__)
+            await msg.reply_text('Тест MP3 не пройден. Проверь логи сервера.')
 
 
 async def on_error(update: object, context: ContextTypes.DEFAULT_TYPE):
@@ -166,6 +210,7 @@ def main():
     app = Application.builder().token(token).concurrent_updates(4).build()
     app.add_handler(CommandHandler('start', start, filters=filters.ChatType.PRIVATE))
     app.add_handler(CommandHandler('help', help_command, filters=filters.ChatType.PRIVATE))
+    app.add_handler(CommandHandler('test', test_command, filters=filters.ChatType.PRIVATE))
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND, handle_text))
     app.add_error_handler(on_error)
     app.run_webhook(listen='0.0.0.0', port=port, url_path='telegram',
