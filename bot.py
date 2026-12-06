@@ -58,7 +58,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text('Пришли ссылку вида https://open.spotify.com/track/...\n'
         'Поддерживаются отдельные треки, один за раз. Файлы до 49 МБ. '
         'Spotify используется для метаданных, аудио ищется отдельно. '
-        'Не все записи доступны для скачивания. /free Исполнитель | Название — открытый архив. /diag — диагностика.')
+        'Не все записи доступны для скачивания. /free Исполнитель | Название — открытый архив. /diag — диагностика. /audius Исполнитель | Название — поиск в Audius.')
 
 
 class DownloadError(RuntimeError):
@@ -293,7 +293,7 @@ async def diag_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
             lines.append(f'{package}: не установлен')
     endpoints = {'Spotify': 'https://open.spotify.com/', 'YouTube Music': 'https://music.youtube.com/',
                  'SoundCloud': 'https://soundcloud.com/', 'Bandcamp': 'https://bandcamp.com/',
-                 'Internet Archive': 'https://archive.org/'}
+                 'Internet Archive': 'https://archive.org/', 'Audius API': 'https://api.audius.co/v1/tracks/search?query=test&limit=1&app_name=SpotifyLoader'}
     async with httpx.AsyncClient(timeout=8, trust_env=False, follow_redirects=False) as client:
         async def probe(label, url):
             try:
@@ -303,6 +303,78 @@ async def diag_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 return f'{label}: {type(exc).__name__}'
         lines.extend(await asyncio.gather(*(probe(k, v) for k, v in endpoints.items())))
     await update.message.reply_text('\n'.join(lines) + '\nHTTP-ответ главной страницы не гарантирует скачивание трека.')
+
+
+def audius_matches(tracks, artist, title):
+    matches = []
+    for track in tracks:
+        if not isinstance(track, dict):
+            continue
+        user = track.get('user') or {}
+        if not isinstance(user, dict):
+            continue
+        if not matching(track.get('title'), title) or not any(
+                matching(user.get(key), artist) for key in ('name', 'handle')):
+            continue
+        permalink = track.get('permalink')
+        if not isinstance(permalink, str) or not re.fullmatch(r'/[A-Za-z0-9._~%\-]+/[A-Za-z0-9._~%\-]+', permalink):
+            continue
+        downloadable = (track.get('downloadable') is True or track.get('is_downloadable') is True)
+        gated = bool(track.get('download_conditions') or track.get('is_download_gated')
+                     or track.get('is_stream_gated') or track.get('stream_conditions')
+                     or track.get('is_purchaseable') or track.get('is_purchasable'))
+        matches.append((f'https://audius.co{permalink}', downloadable, gated))
+    return list(dict.fromkeys(matches))
+
+
+async def audius_search(artist, title):
+    async with httpx.AsyncClient(timeout=12, follow_redirects=False, trust_env=False) as client:
+        response = await client.get('https://api.audius.co/v1/tracks/search',
+                                    params={'query': f'{artist} {title}', 'limit': 30,
+                                            'app_name': 'SpotifyLoader'})
+        response.raise_for_status()
+        data = response.json().get('data')
+        if not isinstance(data, list):
+            raise ValueError('Unexpected Audius response')
+        return audius_matches(data, artist, title)
+
+
+async def show_audius(msg, artist, title):
+    results = await asyncio.wait_for(audius_search(artist, title), timeout=18)
+    log.info('Audius search: exact_matches=%s', len(results))
+    if not results:
+        await msg.reply_text('Audius: точное совпадение исполнителя и названия не найдено.')
+        return False
+    lines = ['Audius: найдены совпадения.']
+    for url, downloadable, gated in results[:5]:
+        if downloadable and not gated:
+            status = 'API отмечает скачивание как доступное. Проверь условия на странице трека.'
+        elif gated:
+            status = 'Есть условия доступа; скачивание не автоматизировано.'
+        else:
+            status = 'Разрешение скачивания не подтверждено.'
+        lines.append(f'{status}\n{url}')
+    await msg.reply_text('\n\n'.join(lines), disable_web_page_preview=True)
+    return True
+
+
+async def audius_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_owner(update):
+        return
+    msg = update.message
+    parts = ' '.join(context.args).split('|', 1)
+    if len(parts) != 2 or not all(0 < len(x.strip()) <= 150 for x in parts):
+        await msg.reply_text('Формат: /audius Исполнитель | Название')
+        return
+    if busy.locked():
+        await msg.reply_text('Уже выполняется обработка.')
+        return
+    async with busy:
+        try:
+            await show_audius(msg, parts[0].strip(), parts[1].strip())
+        except Exception as exc:
+            log.warning('Audius search failed: %s', type(exc).__name__)
+            await msg.reply_text('Audius: не удалось выполнить запрос к каталогу.')
 
 
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -325,13 +397,25 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 try:
                     path = await download(url, folder)
                 except DownloadError as original:
+                    meta = None
                     try:
                         meta = await spotify_metadata(url, folder)
-                        if meta and await send_archive(msg, *meta, folder):
-                            return
-                        log.info('Open archive fallback: %s', 'no exact licensed MP3' if meta else 'metadata unavailable')
                     except Exception as exc:
-                        log.warning('Open archive fallback failed: %s', type(exc).__name__)
+                        log.warning('Spotify metadata fallback failed: %s', type(exc).__name__)
+                    if meta:
+                        try:
+                            if await send_archive(msg, *meta, folder):
+                                return
+                            log.info('Open archive fallback: no exact licensed MP3')
+                        except Exception as exc:
+                            log.warning('Open archive fallback failed: %s', type(exc).__name__)
+                        try:
+                            if await show_audius(msg, *meta):
+                                return
+                        except Exception as exc:
+                            log.warning('Audius fallback failed: %s', type(exc).__name__)
+                    else:
+                        await msg.reply_text('Не удалось получить название и исполнителя. Для поиска в Audius используй /audius Исполнитель | Название.')
                     raise original
                 if path.stat().st_size > MAX_BYTES:
                     await msg.reply_text('Файл слишком большой для отправки через Telegram.')
@@ -406,6 +490,7 @@ def main():
     app.add_handler(CommandHandler('test', test_command, filters=filters.ChatType.PRIVATE))
     app.add_handler(CommandHandler('free', free_command, filters=filters.ChatType.PRIVATE))
     app.add_handler(CommandHandler('diag', diag_command, filters=filters.ChatType.PRIVATE))
+    app.add_handler(CommandHandler('audius', audius_command, filters=filters.ChatType.PRIVATE))
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND, handle_text))
     app.add_error_handler(on_error)
     app.run_webhook(listen='0.0.0.0', port=port, url_path='telegram',
