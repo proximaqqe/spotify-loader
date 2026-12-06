@@ -1,5 +1,10 @@
 import asyncio
 import hashlib
+import json
+from importlib.metadata import version, PackageNotFoundError
+from urllib.parse import quote, urlsplit
+import unicodedata
+import httpx
 import logging
 import os
 import re
@@ -53,7 +58,7 @@ async def help_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text('Пришли ссылку вида https://open.spotify.com/track/...\n'
         'Поддерживаются отдельные треки, один за раз. Файлы до 49 МБ. '
         'Spotify используется для метаданных, аудио ищется отдельно. '
-        'Не все записи доступны для скачивания.')
+        'Не все записи доступны для скачивания. /free Исполнитель | Название — открытый архив. /diag — диагностика.')
 
 
 class DownloadError(RuntimeError):
@@ -123,6 +128,183 @@ async def download(url: str, folder: Path) -> Path:
     return files[0]
 
 
+def normalized(value):
+    return ' '.join(unicodedata.normalize('NFKC', str(value)).casefold().split())
+
+
+def matching(value, expected):
+    return any(normalized(x) == normalized(expected)
+               for x in (value if isinstance(value, list) else [value]))
+
+
+def open_license(value):
+    if not isinstance(value, str):
+        return False
+    parsed = urlsplit(value)
+    return (parsed.scheme in ('http', 'https') and parsed.hostname == 'creativecommons.org'
+            and bool(re.fullmatch(r'/(?:licenses/(?:by|by-sa|by-nc|by-nc-sa|by-nd|by-nc-nd)/[1-4]\.0(?:/[a-z-]+)?|publicdomain/(?:zero|mark)/1\.0)/?', parsed.path)))
+
+
+async def archive_find(artist, title, folder):
+    # Only exact metadata matches, explicit open license, one public MP3.
+    def literal(value):
+        return '"' + str(value).replace('\\', '\\\\').replace('"', '\\"') + '"'
+    query = f'mediatype:audio AND creator:{literal(artist)} AND title:{literal(title)}'
+    async with httpx.AsyncClient(timeout=15, follow_redirects=False, trust_env=False) as client:
+        response = await client.get('https://archive.org/advancedsearch.php', params=[
+            ('q', query), ('fl[]', 'identifier'), ('rows', '10'), ('output', 'json')])
+        response.raise_for_status()
+        for item in response.json().get('response', {}).get('docs', []):
+            ident = item.get('identifier', '')
+            if not re.fullmatch(r'[A-Za-z0-9._-]{1,160}', ident):
+                continue
+            response = await client.get('https://archive.org/metadata/' + quote(ident, safe=''))
+            if response.status_code != 200:
+                continue
+            data = response.json()
+            meta = data.get('metadata', {})
+            license_url = meta.get('licenseurl')
+            if (not matching(meta.get('creator'), artist) or not matching(meta.get('title'), title)
+                    or not open_license(license_url)
+                    or str(meta.get('access-restricted-item', '')).lower() == 'true'
+                    or data.get('is_dark')):
+                continue
+            files = [f for f in data.get('files', []) if str(f.get('name', '')).lower().endswith('.mp3')
+                     and str(f.get('private', '')).lower() != 'true'
+                     and str(f.get('size', '')).isdigit() and 0 < int(f['size']) <= MAX_BYTES]
+            # Multiple MP3s may be separate tracks on an album. Don't guess.
+            if len(files) != 1:
+                continue
+            source = 'https://archive.org/details/' + quote(ident, safe='')
+            url = 'https://archive.org/download/' + quote(ident, safe='') + '/' + quote(files[0]['name'], safe='')
+            path = folder / 'archive.mp3'
+            for _ in range(5):
+                host = urlsplit(url).hostname or ''
+                if urlsplit(url).scheme != 'https' or not (host == 'archive.org' or host.endswith('.archive.org')):
+                    break
+                async with client.stream('GET', url) as audio:
+                    if audio.is_redirect:
+                        url = str(audio.next_request.url)
+                        continue
+                    audio.raise_for_status()
+                    if 'text/html' in audio.headers.get('content-type', '').lower():
+                        break
+                    total = 0
+                    with path.open('wb') as out:
+                        async for chunk in audio.aiter_bytes():
+                            total += len(chunk)
+                            if total > MAX_BYTES:
+                                raise DownloadError('FILE_TOO_LARGE')
+                            out.write(chunk)
+                    if total and await valid_mp3(path):
+                        return path, source, license_url
+                    break
+    return None
+
+
+async def valid_mp3(path):
+    proc = await asyncio.create_subprocess_exec(
+        'ffprobe', '-v', 'error', '-select_streams', 'a:0', '-show_entries',
+        'stream=codec_name', '-of', 'default=nw=1:nk=1', str(path),
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.DEVNULL)
+    try:
+        out, _ = await asyncio.wait_for(proc.communicate(), timeout=12)
+        return proc.returncode == 0 and out.strip() == b'mp3'
+    finally:
+        if proc.returncode is None:
+            proc.kill()
+            await proc.wait()
+
+
+async def spotify_metadata(url, folder):
+    path = folder / 'metadata.spotdl'
+    env = {k: v for k, v in os.environ.items() if k not in {'BOT_TOKEN', 'WEBHOOK_SECRET', 'OWNER_ID'}}
+    proc = await asyncio.create_subprocess_exec(
+        'spotdl', 'save', url, '--save-file', str(path), '--headless',
+        cwd=folder, env=env, stdout=asyncio.subprocess.DEVNULL,
+        stderr=asyncio.subprocess.DEVNULL, start_new_session=True)
+    try:
+        await asyncio.wait_for(proc.wait(), timeout=35)
+    finally:
+        if proc.returncode is None:
+            try:
+                os.killpg(proc.pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            await proc.wait()
+    if proc.returncode or not path.is_file() or path.stat().st_size > 1_000_000:
+        return None
+    data = json.loads(path.read_text(encoding='utf-8'))
+    if isinstance(data, dict):
+        data = data.get('songs', [])
+    if not isinstance(data, list) or len(data) != 1 or not isinstance(data[0], dict):
+        return None
+    song = data[0]
+    artist, title = song.get('artist'), song.get('name')
+    if not artist and isinstance(song.get('artists'), list) and song['artists']:
+        artist = song['artists'][0]
+    if isinstance(artist, str) and isinstance(title, str) and 0 < len(artist) <= 150 and 0 < len(title) <= 150:
+        return artist, title
+    return None
+
+
+async def send_archive(msg, artist, title, folder):
+    match = await asyncio.wait_for(archive_find(artist, title, folder), timeout=55)
+    if not match:
+        return False
+    path, source, license_url = match
+    with path.open('rb') as audio:
+        await msg.reply_audio(audio=audio, filename='track.mp3', performer=artist, title=title,
+                              caption=f'Источник: {source}\nЛицензия: {license_url}',
+                              write_timeout=120, read_timeout=120)
+    log.info('Licensed archive MP3 delivered')
+    return True
+
+
+async def free_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_owner(update):
+        return
+    msg = update.message
+    parts = ' '.join(context.args).split('|', 1)
+    if len(parts) != 2 or not all(0 < len(x.strip()) <= 150 for x in parts):
+        await msg.reply_text('Формат: /free Исполнитель | Название')
+        return
+    if busy.locked():
+        await msg.reply_text('Уже выполняется обработка.')
+        return
+    async with busy:
+        try:
+            with tempfile.TemporaryDirectory(prefix='free-') as tmp:
+                if not await send_archive(msg, parts[0].strip(), parts[1].strip(), Path(tmp)):
+                    await msg.reply_text('В открытом архиве не найден точный одиночный MP3 с указанной лицензией.')
+        except Exception as exc:
+            log.warning('Archive search failed: %s', type(exc).__name__)
+            await msg.reply_text('Открытый архив временно недоступен или файл не прошёл проверку.')
+
+
+async def diag_command(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not is_owner(update):
+        return
+    lines = []
+    for package in ('spotdl', 'yt-dlp', 'python-telegram-bot'):
+        try:
+            lines.append(f'{package}: {version(package)}')
+        except PackageNotFoundError:
+            lines.append(f'{package}: не установлен')
+    endpoints = {'Spotify': 'https://open.spotify.com/', 'YouTube Music': 'https://music.youtube.com/',
+                 'SoundCloud': 'https://soundcloud.com/', 'Bandcamp': 'https://bandcamp.com/',
+                 'Internet Archive': 'https://archive.org/'}
+    async with httpx.AsyncClient(timeout=8, trust_env=False, follow_redirects=False) as client:
+        async def probe(label, url):
+            try:
+                async with client.stream('GET', url) as result:
+                    return f'{label}: HTTP {result.status_code}'
+            except httpx.HTTPError as exc:
+                return f'{label}: {type(exc).__name__}'
+        lines.extend(await asyncio.gather(*(probe(k, v) for k, v in endpoints.items())))
+    await update.message.reply_text('\n'.join(lines) + '\nHTTP-ответ главной страницы не гарантирует скачивание трека.')
+
+
 async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     msg = update.message
     if not is_owner(update):
@@ -139,7 +321,18 @@ async def handle_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await msg.reply_text('🔎 Ищу аудиозапись…')
         try:
             with tempfile.TemporaryDirectory(prefix='music-') as tmp:
-                path = await download(url, Path(tmp))
+                folder = Path(tmp)
+                try:
+                    path = await download(url, folder)
+                except DownloadError as original:
+                    try:
+                        meta = await spotify_metadata(url, folder)
+                        if meta and await send_archive(msg, *meta, folder):
+                            return
+                        log.info('Open archive fallback: %s', 'no exact licensed MP3' if meta else 'metadata unavailable')
+                    except Exception as exc:
+                        log.warning('Open archive fallback failed: %s', type(exc).__name__)
+                    raise original
                 if path.stat().st_size > MAX_BYTES:
                     await msg.reply_text('Файл слишком большой для отправки через Telegram.')
                     return
@@ -211,6 +404,8 @@ def main():
     app.add_handler(CommandHandler('start', start, filters=filters.ChatType.PRIVATE))
     app.add_handler(CommandHandler('help', help_command, filters=filters.ChatType.PRIVATE))
     app.add_handler(CommandHandler('test', test_command, filters=filters.ChatType.PRIVATE))
+    app.add_handler(CommandHandler('free', free_command, filters=filters.ChatType.PRIVATE))
+    app.add_handler(CommandHandler('diag', diag_command, filters=filters.ChatType.PRIVATE))
     app.add_handler(MessageHandler(filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND, handle_text))
     app.add_error_handler(on_error)
     app.run_webhook(listen='0.0.0.0', port=port, url_path='telegram',
