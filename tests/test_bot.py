@@ -28,6 +28,18 @@ class BotTests(unittest.TestCase):
         self.assertEqual(bot.classify_download_error("AudioProviderError"), "AUDIO_PROVIDER")
         self.assertEqual(bot.classify_download_error("HTTP Error 403"), "SOURCE_ACCESS_DENIED")
 
+    def test_audius_matches(self):
+        tracks = [
+            {"title":"Analog Decay", "user":{"name":"Cast Heal"}, "permalink":"/castheal/analog-decay", "downloadable":True},
+            {"title":"Analog Decay", "user":{"name":"Another Artist"}, "permalink":"/other/analog-decay", "downloadable":True},
+            {"title":"Analog Decay", "user":{"name":"Cast Heal"}, "permalink":"/castheal/gated", "downloadable":True, "download_conditions":{"tip":True}},
+            {"title":"Analog Decay", "user":{"name":"Cast Heal"}, "permalink":"//evil.example", "downloadable":True},
+        ]
+        self.assertEqual(bot.audius_matches(tracks, "cast heal", "analog decay"), [
+            ("https://audius.co/castheal/analog-decay", True, False),
+            ("https://audius.co/castheal/gated", True, True),
+        ])
+
     def test_owner(self):
         update = SimpleNamespace(effective_user=SimpleNamespace(id=123),
                                  effective_chat=SimpleNamespace(type="private"))
