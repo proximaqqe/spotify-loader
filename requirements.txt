@@ -1,2 +1,2 @@
 python-telegram-bot[webhooks]==22.8
-spotdl==4.6.0
+yt-dlp[default]==2026.12.06
